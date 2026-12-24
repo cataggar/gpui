@@ -495,12 +495,46 @@ bool is_shaped(Quad quad) {
     return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
 
+// Everything the fragment shader needs is passed to it, because reading the quad from its
+// structured buffer again for every pixel is slow, especially on software adapters.
 struct QuadFragmentInput {
-    nointerpolation uint quad_id: TEXCOORD0;
+    nointerpolation bool simple: TEXCOORD0;
     float4 position: SV_Position;
     nointerpolation float4 border_color: COLOR0;
     PreparedBackground background;
+    // Origin and size.
+    nointerpolation float4 bounds: TEXCOORD3;
+    // Top left, top right, bottom right and bottom left.
+    nointerpolation float4 corner_radii: TEXCOORD4;
+    // Top, right, bottom and left.
+    nointerpolation float4 border_widths: TEXCOORD5;
+    // `gradient_angle_or_pattern_height` and the percentage of each color stop.
+    nointerpolation float3 background_params: TEXCOORD6;
+    // The background's color space and the border style.
+    nointerpolation uint2 styles: TEXCOORD7;
 };
+
+// Rebuilds the parts of a quad that the fragment shader uses.
+Quad quad_from_fragment_input(QuadFragmentInput input) {
+    Quad quad = (Quad)0;
+    quad.border_style = input.styles.y;
+    quad.bounds.origin = input.bounds.xy;
+    quad.bounds.size = input.bounds.zw;
+    quad.background.tag = input.background.tag;
+    quad.background.color_space = input.styles.x;
+    quad.background.gradient_angle_or_pattern_height = input.background_params.x;
+    quad.background.colors[0].percentage = input.background_params.y;
+    quad.background.colors[1].percentage = input.background_params.z;
+    quad.corner_radii.top_left = input.corner_radii.x;
+    quad.corner_radii.top_right = input.corner_radii.y;
+    quad.corner_radii.bottom_right = input.corner_radii.z;
+    quad.corner_radii.bottom_left = input.corner_radii.w;
+    quad.border_widths.top = input.border_widths.x;
+    quad.border_widths.right = input.border_widths.y;
+    quad.border_widths.bottom = input.border_widths.z;
+    quad.border_widths.left = input.border_widths.w;
+    return quad;
+}
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 bool is_opaque_rectangle(Quad quad) {
@@ -532,18 +566,28 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    bool simple = !is_shaped(quad) && quad.background.tag == 0u;
-    output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
+    output.simple = !is_shaped(quad) && quad.background.tag == 0u;
     output.background = prepare_background(quad.background);
+    output.bounds = float4(quad.bounds.origin, quad.bounds.size);
+    output.corner_radii = float4(
+        quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    output.border_widths = float4(
+        quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    output.background_params = float3(
+        quad.background.gradient_angle_or_pattern_height,
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
+    output.styles = uint2(quad.background.color_space, quad.border_style);
     return output;
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+    if (input.simple) {
         return input.background.color0;
     }
 
-    Quad quad = quads[input.quad_id];
+    Quad quad = quad_from_fragment_input(input);
     float4 background =
         background_color(input.background, quad.background, quad.bounds, input.position.xy);
     bool unrounded = !has_rounded_corners(quad.corner_radii);
@@ -1245,12 +1289,21 @@ struct MonochromeSprite {
     TransformationMatrix transformation;
 };
 
+struct AlphaCorrection {
+    float3 slope: TEXCOORD2;
+    float3 intercept: TEXCOORD3;
+    float contrast: TEXCOORD4;
+};
+
 struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
+    nointerpolation float4 tile_texel_centers: TEXCOORD0;
+    // The offset from a pixel to its texel in the atlas, and whether each pixel has exactly one.
+    nointerpolation float3 texel_offset: TEXCOORD1;
+    nointerpolation AlphaCorrection correction;
     float4 clip_distance: SV_ClipDistance;
-    nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
@@ -1263,25 +1316,6 @@ float4 tile_texel_centers(AtlasTile tile) {
     float2 first = float2(tile.bounds.origin) + 0.5;
     float2 last = float2(tile.bounds.origin) + float2(tile.bounds.size) - 0.5;
     return float4(first, last) / atlas_size.xyxy;
-}
-
-MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-    uint sprite_id = batch_start_index + instance_id;
-    MonochromeSprite sprite = mono_sprites[sprite_id];
-    float4 device_position =
-        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
-    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
-    float4 color = hsla_to_rgba(sprite.color);
-
-    MonochromeSpriteFragmentInput output;
-    output.position = device_position;
-    output.tile_position = tile_position;
-    output.color = color;
-    output.clip_distance = clip_distance;
-    output.tile_texel_centers = tile_texel_centers(sprite.tile);
-    return output;
 }
 
 // Adapted from https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
@@ -1299,67 +1333,86 @@ float light_on_dark_contrast(float enhancedContrast, float3 color) {
     return enhancedContrast * multiplier;
 }
 
-float enhance_contrast(float alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
+// The parts of the contrast and gamma correction that depend only on the text color, so that they
+// aren't recomputed for every pixel.
+AlphaCorrection prepare_alpha_correction(float3 color, float3 brightness, float enhanced_contrast) {
+    AlphaCorrection correction;
+    correction.slope = gamma_ratios.x * brightness + gamma_ratios.y;
+    correction.intercept = gamma_ratios.z * brightness + gamma_ratios.w;
+    correction.contrast = light_on_dark_contrast(enhanced_contrast, color);
+    return correction;
 }
 
-float3 enhance_contrast3(float3 alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
+float3 correct_alpha(float3 alpha, AlphaCorrection correction) {
+    float k = correction.contrast;
+    float3 contrasted = alpha * (k + 1.0f) / (alpha * k + 1.0f);
+    float3 brightness_adjustment = correction.slope * contrasted + correction.intercept;
+    return contrasted + contrasted * (1.0f - contrasted) * brightness_adjustment;
 }
 
-float apply_alpha_correction(float a, float b, float4 g) {
-    float brightness_adjustment = g.x * b + g.y;
-    float correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
+MonochromeSpriteFragmentInput sprite_vertex(uint vertex_id, MonochromeSprite sprite) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 origin = sprite.bounds.origin + sprite.transformation.translation;
+    bool is_unscaled = all(sprite.transformation.rotation_scale == float2x2(1.0, 0.0, 0.0, 1.0))
+        && all(sprite.bounds.size == float2(sprite.tile.bounds.size))
+        && all(origin == floor(origin));
+
+    MonochromeSpriteFragmentInput output = (MonochromeSpriteFragmentInput)0;
+    output.position =
+        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+    output.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    output.color = hsla_to_rgba(sprite.color);
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
+    output.texel_offset =
+        float3(float2(sprite.tile.bounds.origin) - origin, is_unscaled ? 1.0 : 0.0);
+    output.clip_distance = distance_from_clip_rect_transformed(
+        unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    return output;
 }
 
-float3 apply_alpha_correction3(float3 a, float3 b, float4 g) {
-    float3 brightness_adjustment = g.x * b + g.y;
-    float3 correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
+float3 sprite_coverage(MonochromeSpriteFragmentInput input) {
+    // Filtering is slow on software adapters, and has no effect on an unscaled sprite like a glyph.
+    if (input.texel_offset.z != 0.0) {
+        return t_sprite.Load(int3(int2(input.position.xy + input.texel_offset.xy), 0)).rgb;
+    }
+
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    // Atlas textures have a single mip level.
+    return t_sprite.SampleLevel(s_sprite, tile_position, 0.0).rgb;
 }
 
-float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-    float brightness = color_brightness(color);
-
-    float contrasted = enhance_contrast(sample, enhanced_contrast);
-    return apply_alpha_correction(contrasted, brightness, gamma_ratios);
-}
-
-float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-
-    float3 contrasted = enhance_contrast3(sample, enhanced_contrast);
-    return apply_alpha_correction3(contrasted, color, gamma_ratios);
+MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    MonochromeSpriteFragmentInput output =
+        sprite_vertex(vertex_id, mono_sprites[batch_start_index + instance_id]);
+    output.correction = prepare_alpha_correction(
+        output.color.rgb, color_brightness(output.color.rgb).xxx, grayscale_enhanced_contrast);
+    return output;
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
-    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
-    float2 tile_position = clamp(
-        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
-    float sample = t_sprite.Sample(s_sprite, tile_position).r;
-    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
-    return float4(input.color.rgb, input.color.a * alpha_corrected);
+    float alpha = correct_alpha(sprite_coverage(input).rrr, input.correction).r;
+    return float4(input.color.rgb, input.color.a * alpha);
 }
 
 MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    return monochrome_sprite_vertex(vertex_id, instance_id);
+    MonochromeSpriteFragmentInput output =
+        sprite_vertex(vertex_id, mono_sprites[batch_start_index + instance_id]);
+    output.correction = prepare_alpha_correction(
+        output.color.rgb, output.color.rgb, subpixel_enhanced_contrast);
+    return output;
 }
 
 SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
-    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
-    float2 tile_position = clamp(
-        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
-    float3 sample = t_sprite.Sample(s_sprite, tile_position).rgb;
+    float3 coverage = sprite_coverage(input);
     if (is_bgr) {
-        sample = sample.bgr;
+        coverage = coverage.bgr;
     }
-    float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    output.alpha = float4(input.color.a * correct_alpha(coverage, input.correction), 1.0f);
     return output;
 }
 
