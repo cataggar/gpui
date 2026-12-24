@@ -93,6 +93,11 @@ name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
 
+[[bench]]
+name = "virtualized_list"
+harness = false
+required-features = ["bench-support"]
+
 [dependencies]
 anyhow.workspace = true
 gpui.workspace = true
