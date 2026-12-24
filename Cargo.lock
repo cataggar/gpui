@@ -2513,6 +2513,7 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
+ "rand 0.9.5",
  "windows",
 ]
 

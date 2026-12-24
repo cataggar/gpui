@@ -44,6 +44,8 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// See [`DirectXAtlas::generation`].
+    generation: u64,
 }
 
 struct DirectXAtlasTexture {
@@ -66,6 +68,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            generation: 0,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -87,6 +90,12 @@ impl DirectXAtlas {
         Some(texture.view.clone())
     }
 
+    /// Changes whenever tiles that a scene may refer to stop showing what they
+    /// did, so a sprite that hasn't changed may look different.
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.borrow().backend.generation
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
@@ -98,6 +107,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.generation += 1;
         });
     }
 }
@@ -161,6 +171,7 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.generation += 1;
         let id = tile.texture_id;
 
         let textures = match id.kind {

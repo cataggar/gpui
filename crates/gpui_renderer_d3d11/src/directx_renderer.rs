@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -35,7 +35,8 @@ use windows::{
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -66,9 +67,11 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
+use crate::damage::{DamageTracker, FrameInputs, cull};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::quad_passes::{Fills, QuadPasses};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -97,6 +100,15 @@ impl RenderTargetKind {
             }
         )
     }
+
+    /// How many buffers the target's frames cycle through.
+    fn buffer_count(&self) -> usize {
+        match self {
+            RenderTargetKind::Window { .. } => BUFFER_COUNT,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => 1,
+        }
+    }
 }
 
 /// Renders GPUI scenes into a window using Direct3D 11.
@@ -109,6 +121,11 @@ pub struct D3D11Renderer {
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
+    damage: DamageTracker,
+    /// The part of the scene in the rows being drawn, kept for its allocations.
+    visible_scene: Scene,
+    fills: Fills,
+    quad_passes: QuadPasses,
 
     width: u32,
     height: u32,
@@ -131,6 +148,10 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
+    /// `device_context1` on software adapters, where filling pixels is what
+    /// makes a frame slow. There, what hasn't changed isn't drawn again, and
+    /// backgrounds are drawn with `ClearView`.
+    software_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -206,7 +227,10 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
-        let device_context1 = device_context.cast().ok();
+        let device_context1: Option<ID3D11DeviceContext1> = device_context.cast().ok();
+        let software_context1 = device_context1
+            .clone()
+            .filter(|_| is_software_adapter(adapter) && supports_clear_view(device));
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -214,6 +238,7 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             device_context1,
+            software_context1,
             dxgi_device,
             annotation,
         })
@@ -299,6 +324,10 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            damage: DamageTracker::new(target.buffer_count()),
+            visible_scene: Scene::default(),
+            fills: Fills::default(),
+            quad_passes: QuadPasses::default(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -340,13 +369,16 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    /// Prepares to draw in `area`. `clear_color` is only used if there are no
+    /// fills, which otherwise include it.
+    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32, area: RECT) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
+        let devices = self.devices.as_ref().expect("devices missing");
+        let device_context = &devices.device_context;
+        let render_target_view = resources
+            .render_target_view
             .as_ref()
-            .expect("devices missing")
-            .device_context;
+            .context("missing render target view")?;
         let FontRenderingParams {
             gamma_ratios,
             grayscale_enhanced_contrast,
@@ -366,14 +398,26 @@ impl D3D11Renderer {
                 _pad: [0; 2],
             }],
         )?;
+        match &devices.software_context1 {
+            Some(context1) => {
+                for fill in self.fills.fills() {
+                    // SAFETY: the view is alive and belongs to this context's
+                    // device, and the color and area outlive the call.
+                    unsafe {
+                        context1.ClearView(
+                            render_target_view,
+                            &fill.color,
+                            Some(slice::from_ref(&fill.area)),
+                        )
+                    };
+                }
+            }
+            // SAFETY: the view is alive and belongs to this context's device.
+            None => unsafe {
+                device_context.ClearRenderTargetView(render_target_view, clear_color)
+            },
+        }
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -389,6 +433,7 @@ impl D3D11Renderer {
             );
             device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context.RSSetScissorRects(Some(slice::from_ref(&area)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
@@ -416,6 +461,11 @@ impl D3D11Renderer {
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if result != S_OK {
+            // The frame may not have been shown, for example because the window
+            // was occluded, in which case the buffers may not have moved on.
+            self.damage.reset();
+        }
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -438,6 +488,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.damage.reset();
         self.resources.take();
         self.direct_composition.take();
         self.devices.take();
@@ -490,18 +541,81 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        if self.render_changes(scene, clear_color(background_appearance))? {
+            self.present()?;
+        }
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
-    /// primitive batch of `scene` into it, without presenting. Shared by
-    /// [`draw`](Self::draw) (which then presents) and
-    /// [`render_to_image`](Self::render_to_image) (which reads the target back
-    /// instead), so the two cannot drift.
+    /// primitive batch of `scene` into it, without presenting.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        // The render target no longer holds what the tracker expects.
+        self.damage.reset();
+        self.render_rows(scene, clear_color, 0..self.height)
+    }
+
+    /// Does the same as [`render`](Self::render), but leaves out what the render
+    /// target already shows. The target must be presented afterwards, unless
+    /// this returns `false` because the last frame looked the same.
+    ///
+    /// Working out what changed takes time that only software adapters gain back.
+    pub(crate) fn render_changes(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<bool> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        if devices.software_context1.is_none() {
+            self.render(scene, clear_color)?;
+            return Ok(true);
+        }
+        let inputs = FrameInputs {
+            height: self.height,
+            clear_color,
+            atlas_generation: self.atlas.generation(),
+        };
+        let Some(rows) = self.damage.next_frame(scene, inputs) else {
+            return Ok(false);
+        };
+        let result = self.render_rows(scene, clear_color, rows);
+        if result.is_err() {
+            self.damage.reset();
+        }
+        result.map(|()| true)
+    }
+
+    fn render_rows(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        rows: Range<u32>,
+    ) -> Result<()> {
+        let area = RECT {
+            left: 0,
+            top: rows.start as i32,
+            right: self.width as i32,
+            bottom: rows.end as i32,
+        };
+        if rows == (0..self.height) {
+            return self.render_area(scene, clear_color, area);
+        }
+        let mut visible = std::mem::take(&mut self.visible_scene);
+        cull(scene, &rows, &mut visible);
+        let result = self.render_area(&visible, clear_color, area);
+        self.visible_scene = visible;
+        result
+    }
+
+    /// Draws a scene without touching pixels outside of `area`. Every frame goes
+    /// through this, so what is presented and what is read back cannot drift.
+    fn render_area(&mut self, scene: &Scene, clear_color: [f32; 4], area: RECT) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        if devices.software_context1.is_some() {
+            self.fills.choose(scene, area, clear_color);
+        } else {
+            self.fills.clear();
+        }
+        self.quad_passes.sort(&scene.quads, self.fills.quads());
+
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(&clear_color, depth_scale, area)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -510,14 +624,15 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        let opaque_quads = self.quad_passes.opaque();
+        if !opaque_quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({})", opaque_quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(opaque_quads)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -540,7 +655,8 @@ impl D3D11Renderer {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    let shaped_quads = self.quad_passes.shaped(range);
+                    self.draw_quads(shaped_quads.start, shaped_quads.len())
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -685,7 +801,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, range: Range<usize>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -694,7 +810,8 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            range.start as u32,
+            range.len() as u32,
         )
     }
 
@@ -715,6 +832,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.damage.reset();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -764,11 +882,12 @@ impl D3D11Renderer {
             )?;
         }
 
-        if !scene.quads.is_empty() {
+        let quads = self.quad_passes.quads();
+        if !quads.is_empty() {
             self.pipelines.quad_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &scene.quads,
+                quads,
             )?;
         }
 
@@ -993,7 +1112,7 @@ impl D3D11Renderer {
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let desc = unsafe { devices.adapter.GetDesc1() }?;
-        let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+        let is_software_emulated = is_software_adapter(&devices.adapter);
         let device_name = String::from_utf16_lossy(&desc.Description)
             .trim_matches(char::from(0))
             .to_string();
@@ -1437,22 +1556,17 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
-    /// rectangles.
+    /// Draws opaque rectangles from the quad pipeline's buffer.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
+        first_quad: u32,
         quad_count: u32,
     ) -> Result<()> {
-        if quad_count == 0 {
-            return Ok(());
-        }
-        quad_pipeline.ensure_range(0, quad_count)?;
-        // Drawing front to back lets the depth test skip pixels that a later
-        // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        quad_pipeline.ensure_range(first_quad, quad_count)?;
+        update_batch_start(device_context, batch_params_buffer, first_quad)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1503,6 +1617,26 @@ fn create_direct_composition(
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
     Ok(Some(composition))
+}
+
+fn is_software_adapter(adapter: &IDXGIAdapter1) -> bool {
+    // SAFETY: the adapter is alive, and the call has no other preconditions.
+    unsafe { adapter.GetDesc1() }
+        .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+}
+
+fn supports_clear_view(device: &ID3D11Device) -> bool {
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+    // SAFETY: `options` is the type that this feature is reported in, and it is
+    // writable for the size that is passed.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    result.is_ok() && options.ClearView.as_bool()
 }
 
 /// The color a window's frame starts from before the scene is drawn.
@@ -1692,7 +1826,7 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: true.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
@@ -1983,5 +2117,546 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AtlasKey, AtlasTile, BgraImage, BorderStyle, Bounds, ContentMask, Corners, Edges, FontId,
+        GlyphId, Hsla, ImageId, PathBuilder, Primitive, Radians, RenderGlyphParams,
+        RenderImageParams, RenderSvgParams, Rgba, ScaledPixels, TransformationMatrix, hsla,
+        linear_color_stop, linear_gradient, point, px, size,
+    };
+    use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+    use std::borrow::Cow;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        },
+        core::w,
+    };
+
+    const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const TILE_SIZE: usize = 24;
+
+    impl D3D11Renderer {
+        /// Draws as if the adapter were a software one, or as if it weren't, so
+        /// that tests cover both regardless of the machine's hardware.
+        fn draw_like_software(mut self, is_software: bool) -> Self {
+            let devices = self.devices.as_mut().unwrap();
+            devices.software_context1 = devices.device_context1.clone().filter(|_| is_software);
+            self
+        }
+    }
+
+    fn new_offscreen(devices: &DirectXDevices, is_software: bool) -> Result<D3D11Renderer> {
+        let font_rendering_params = FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        };
+        D3D11Renderer::new_offscreen(devices, font_rendering_params)
+            .map(|renderer| renderer.draw_like_software(is_software))
+    }
+
+    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+        size(DevicePixels(width), DevicePixels(height))
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        )
+    }
+
+    fn rectangle(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    fn scene_of(primitives: impl IntoIterator<Item = Primitive>) -> Scene {
+        let mut scene = Scene::default();
+        for primitive in primitives {
+            scene.insert_primitive(primitive);
+        }
+        scene.finish();
+        scene
+    }
+
+    fn image(renderer: &D3D11Renderer) -> Result<BgraImage> {
+        renderer.read_render_target(WindowBackgroundAppearance::Opaque)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum TileKind {
+        Monochrome,
+        Subpixel,
+        Polychrome,
+    }
+
+    fn tile_key(kind: TileKind, index: usize) -> AtlasKey {
+        match kind {
+            TileKind::Monochrome => AtlasKey::Svg(RenderSvgParams {
+                path: index.to_string().into(),
+                size: device_size(TILE_SIZE as i32, TILE_SIZE as i32),
+            }),
+            TileKind::Subpixel => AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(index as u32),
+                font_size: px(TILE_SIZE as f32),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            }),
+            TileKind::Polychrome => AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(index),
+                frame_index: 0,
+            }),
+        }
+    }
+
+    fn insert_tile(renderer: &D3D11Renderer, key: AtlasKey, texels: &[u8]) -> Result<AtlasTile> {
+        renderer
+            .atlas
+            .get_or_insert_with(key, &mut || {
+                let tile_size = device_size(TILE_SIZE as i32, TILE_SIZE as i32);
+                Ok(Some((tile_size, Cow::Borrowed(texels))))
+            })?
+            .context("tile has no contents")
+    }
+
+    fn sprite(
+        kind: TileKind,
+        tile: AtlasTile,
+        bounds: Bounds<ScaledPixels>,
+        color: Hsla,
+        transformation: TransformationMatrix,
+    ) -> Primitive {
+        // Leave room for the corners of sprites that are rotated.
+        let content_mask = ContentMask {
+            bounds: bounds.dilate(ScaledPixels(8.0)),
+        };
+        match kind {
+            TileKind::Monochrome => MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile,
+                bounds,
+                content_mask,
+                color,
+                transformation,
+            }
+            .into(),
+            TileKind::Subpixel => SubpixelSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                bounds,
+                content_mask,
+                color,
+                transformation,
+            }
+            .into(),
+            TileKind::Polychrome => PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: color.a,
+                bounds,
+                content_mask,
+                corner_radii: Corners::default(),
+            }
+            .into(),
+        }
+    }
+
+    /// The contents of a window, which change a little from frame to frame.
+    struct Picture {
+        rng: StdRng,
+        size: Size<DevicePixels>,
+        clear_color: [f32; 4],
+        primitives: Vec<Primitive>,
+        tiles: Vec<(TileKind, AtlasTile)>,
+    }
+
+    impl Picture {
+        fn new(renderers: [&D3D11Renderer; 2], primitive_count: usize) -> Result<Self> {
+            let mut picture = Self {
+                rng: StdRng::seed_from_u64(0),
+                size: device_size(400, 500),
+                clear_color: BLACK,
+                primitives: Vec::new(),
+                tiles: Vec::new(),
+            };
+            for kind in [
+                TileKind::Monochrome,
+                TileKind::Subpixel,
+                TileKind::Polychrome,
+            ] {
+                let tile = picture.replace_tile(renderers, kind)?;
+                picture.tiles.push((kind, tile));
+            }
+            // Like most windows, start with backgrounds that hide what's behind.
+            for bounds in [
+                bounds(0.0, 0.0, 400.0, 500.0),
+                bounds(20.0, 60.0, 360.0, 400.0),
+            ] {
+                let color = picture.opaque_color();
+                picture.primitives.push(rectangle(bounds, color).into());
+            }
+            for _ in 0..primitive_count {
+                let primitive = picture.primitive();
+                picture.primitives.push(primitive);
+            }
+            Ok(picture)
+        }
+
+        fn opaque_color(&mut self) -> Hsla {
+            Rgba {
+                r: self.rng.random(),
+                g: self.rng.random(),
+                b: self.rng.random(),
+                a: 1.0,
+            }
+            .into()
+        }
+
+        fn color(&mut self) -> Hsla {
+            let color = self.opaque_color();
+            color.opacity(*[1.0, 0.5].choose(&mut self.rng).unwrap())
+        }
+
+        /// Uploads new texels for a kind of tile, probably to where the last
+        /// ones were, which leaves sprites that refer to it unchanged.
+        fn replace_tile(
+            &mut self,
+            renderers: [&D3D11Renderer; 2],
+            kind: TileKind,
+        ) -> Result<AtlasTile> {
+            let bytes_per_texel = if kind == TileKind::Monochrome { 1 } else { 4 };
+            let texels: Vec<u8> = (0..TILE_SIZE * TILE_SIZE * bytes_per_texel)
+                .map(|_| self.rng.random())
+                .collect();
+            let [tile, other] = renderers.map(|renderer| {
+                renderer.atlas.remove(&tile_key(kind, 0));
+                insert_tile(renderer, tile_key(kind, 0), &texels)
+            });
+            let (tile, other) = (tile?, other?);
+            assert_eq!(tile, other);
+            Ok(tile)
+        }
+
+        fn primitive(&mut self) -> Primitive {
+            let rng = &mut self.rng;
+            let height = if rng.random_bool(0.1) { 350.0 } else { 40.0 };
+            let mut bounds = bounds(
+                rng.random_range(-60.0..400.0),
+                rng.random_range(-60.0..500.0),
+                rng.random_range(0.0..300.0),
+                rng.random_range(0.0..height),
+            );
+            if rng.random_bool(0.5) {
+                bounds = bounds.map(|coordinate| ScaledPixels(coordinate.0.round()));
+            }
+            let mask_offset = point(
+                ScaledPixels(rng.random_range(0.0..8.0)),
+                ScaledPixels(rng.random_range(-8.0..8.0)),
+            );
+            let content_mask = ContentMask {
+                bounds: bounds + mask_offset,
+            };
+            let corner_radii = Corners::all(ScaledPixels(rng.random_range(0.0..8.0)));
+            let kind = rng.random_range(0..8);
+            let color = self.color();
+            match kind {
+                0 => {
+                    if self.rng.random_bool(0.5) {
+                        // Large enough to be a fill if nothing is behind it.
+                        bounds.origin = bounds.origin.map(|edge| edge * 0.25);
+                        bounds.size = size(ScaledPixels(300.7), ScaledPixels(280.3));
+                    }
+                    rectangle(bounds, color).into()
+                }
+                1 => Quad {
+                    corner_radii,
+                    border_widths: Edges::all(ScaledPixels(2.0)),
+                    border_color: self.color(),
+                    content_mask,
+                    ..rectangle(bounds, color)
+                }
+                .into(),
+                2 => Quad {
+                    background: linear_gradient(
+                        45.0,
+                        linear_color_stop(color, 0.0),
+                        linear_color_stop(self.color(), 1.0),
+                    ),
+                    ..rectangle(bounds, color)
+                }
+                .into(),
+                3 => {
+                    let blur_radius = ScaledPixels(5.0);
+                    let shape_bounds = bounds;
+                    let bounds = shape_bounds.dilate(ScaledPixels(15.0));
+                    Shadow {
+                        order: 0,
+                        blur_radius,
+                        bounds,
+                        corner_radii,
+                        content_mask: ContentMask { bounds },
+                        color,
+                        shape_bounds,
+                        shape_corner_radii: corner_radii,
+                        inset: false.into(),
+                        pad: 0,
+                    }
+                    .into()
+                }
+                4 => {
+                    bounds.size.height = ScaledPixels(6.0);
+                    Underline {
+                        order: 0,
+                        wave_thickness: ScaledPixels(2.0),
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        color,
+                        thickness: ScaledPixels(2.0),
+                        wavy: self.rng.random_bool(0.5).into(),
+                    }
+                    .into()
+                }
+                5 => {
+                    let corner =
+                        |corner: gpui::Point<ScaledPixels>| point(px(corner.x.0), px(corner.y.0));
+                    let mut path = PathBuilder::fill();
+                    path.move_to(corner(bounds.origin));
+                    path.curve_to(corner(bounds.bottom_right()), corner(bounds.top_right()));
+                    path.line_to(corner(bounds.bottom_left()));
+                    path.close();
+                    let content_mask = ContentMask {
+                        bounds: Bounds::from_corners(
+                            corner(content_mask.bounds.origin),
+                            corner(content_mask.bounds.bottom_right()),
+                        ),
+                    };
+                    PaintedPath::new(path.build().unwrap(), 1.0, content_mask, color.into()).into()
+                }
+                _ => {
+                    let (kind, tile) = *self.tiles.choose(&mut self.rng).unwrap();
+                    let tile_size = ScaledPixels(TILE_SIZE as f32);
+                    bounds.size = size(tile_size, tile_size);
+                    let transformation = if self.rng.random_bool(0.3) {
+                        let center = bounds.center();
+                        TransformationMatrix::unit()
+                            .translate(center)
+                            .rotate(Radians(self.rng.random_range(0.0..6.0)))
+                            .translate(point(-center.x, -center.y))
+                    } else {
+                        TransformationMatrix::unit()
+                    };
+                    sprite(kind, tile, bounds, color, transformation)
+                }
+            }
+        }
+
+        fn change(&mut self, renderers: [&D3D11Renderer; 2]) -> Result<()> {
+            // The first two primitives are the backgrounds.
+            let index = self.rng.random_range(2..self.primitives.len());
+            match self.rng.random_range(0..20) {
+                0..=2 => {}
+                3..=11 => self.primitives[index] = self.primitive(),
+                12..=13 if self.primitives.len() > 3 => {
+                    self.primitives.remove(index);
+                }
+                14..=15 => {
+                    let primitive = self.primitive();
+                    self.primitives.insert(index, primitive);
+                }
+                16 => {
+                    let other = self.rng.random_range(2..self.primitives.len());
+                    self.primitives.swap(index, other);
+                }
+                17 => {
+                    let kind = self.tiles.choose(&mut self.rng).unwrap().0;
+                    let tile = self.replace_tile(renderers, kind)?;
+                    let is_same_kind = |(other, _): &&mut (TileKind, AtlasTile)| *other == kind;
+                    self.tiles.iter_mut().find(is_same_kind).unwrap().1 = tile;
+                }
+                18 => {
+                    let sizes = [(400, 500), (400, 501), (400, 440), (380, 500)];
+                    let (width, height) = *sizes.choose(&mut self.rng).unwrap();
+                    self.size = device_size(width, height);
+                }
+                _ => self.clear_color = [self.rng.random(), 0.5, 0.0, 1.0],
+            }
+            Ok(())
+        }
+    }
+
+    /// Draws a changing picture while leaving out what hasn't changed, and
+    /// compares it to drawing every frame from nothing without any shortcuts.
+    fn check_changes(
+        devices: &DirectXDevices,
+        mut renderer: D3D11Renderer,
+        mut present: impl FnMut(&mut D3D11Renderer) -> Result<()>,
+    ) -> Result<()> {
+        let mut reference = new_offscreen(devices, false)?;
+        let (mut unchanged_frames, mut partial_frames) = (0, 0);
+        // There is only sometimes something behind a rectangle in a sparse picture.
+        for (primitive_count, frame_count) in [(3, 600), (60, 200)] {
+            let mut picture = Picture::new([&renderer, &reference], primitive_count)?;
+            let mut shown = None;
+            for frame in 0..frame_count {
+                let scene = scene_of(picture.primitives.iter().cloned());
+
+                renderer.try_resize(picture.size)?;
+                if renderer.render_changes(&scene, picture.clear_color)? {
+                    partial_frames += usize::from(!renderer.visible_scene.quads.is_empty());
+                    renderer.visible_scene.clear();
+                    shown = Some(image(&renderer)?);
+                    present(&mut renderer)?;
+                } else {
+                    unchanged_frames += 1;
+                }
+
+                reference.try_resize(picture.size)?;
+                reference.render(&scene, picture.clear_color)?;
+                assert!(
+                    shown.as_ref() == Some(&image(&reference)?),
+                    "frame {frame} of {primitive_count} primitives looks different"
+                );
+                picture.change([&renderer, &reference])?;
+            }
+        }
+        // Make sure that there were shortcuts to check.
+        assert!(unchanged_frames > 10, "{unchanged_frames} unchanged frames");
+        assert!(partial_frames > 50, "{partial_frames} partial frames");
+        Ok(())
+    }
+
+    #[test]
+    fn changes_look_the_same_as_full_frames() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let renderer = new_offscreen(&devices, true)?;
+        check_changes(&devices, renderer, |_| Ok(()))
+    }
+
+    #[test]
+    fn changes_to_a_window_look_the_same_as_full_frames() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        // SAFETY: the arguments are valid, and the system defines the class.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?;
+        let font_rendering_params = new_offscreen(&devices, true)?.font_rendering_params;
+        let renderer = D3D11Renderer::new(
+            hwnd,
+            &devices,
+            true,
+            font_rendering_params,
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .draw_like_software(true);
+        check_changes(&devices, renderer, D3D11Renderer::present)?;
+        // SAFETY: this thread created the window, and its renderer is gone.
+        unsafe { DestroyWindow(hwnd) }?;
+        Ok(())
+    }
+
+    /// A background can be a fill in one frame and part of the opaque pass in
+    /// another, which would show if their colors were rounded differently.
+    #[test]
+    fn fills_have_the_same_color_as_shaded_quads() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let mut renderer = new_offscreen(&devices, true)?;
+        renderer.try_resize(device_size(272, 256))?;
+        let mut rng = StdRng::seed_from_u64(0);
+        for index in 0..500 {
+            let color: Hsla = if index % 2 == 0 {
+                gpui::rgb(rng.random_range(0..0x100_0000)).into()
+            } else {
+                hsla(rng.random(), rng.random(), rng.random(), 1.0)
+            };
+            let scene = scene_of([
+                rectangle(bounds(0.0, 0.0, 256.0, 256.0), color).into(),
+                rectangle(bounds(256.0, 0.0, 16.0, 256.0), color).into(),
+            ]);
+            renderer.render(&scene, BLACK)?;
+            assert_eq!(renderer.fills.quads(), [0]);
+            let image = image(&renderer)?;
+            assert_eq!(image.pixels()[0], image.pixels()[256], "{color:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unscaled_sprites_show_each_texel_once() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let mut renderer = new_offscreen(&devices, false)?;
+        renderer.try_resize(device_size(64, 64))?;
+        let mut rng = StdRng::seed_from_u64(0);
+        for kind in [TileKind::Monochrome, TileKind::Subpixel] {
+            // A neighbor in the atlas shows up if texels are off by any amount.
+            let bytes_per_texel = if kind == TileKind::Monochrome { 1 } else { 4 };
+            let blank = vec![255; TILE_SIZE * TILE_SIZE * bytes_per_texel];
+            insert_tile(&renderer, tile_key(kind, 0), &blank)?;
+            let is_covered: Vec<bool> = (0..TILE_SIZE * TILE_SIZE).map(|_| rng.random()).collect();
+            let texels: Vec<u8> = is_covered
+                .iter()
+                .flat_map(|is_covered| {
+                    std::iter::repeat_n(if *is_covered { 255 } else { 0 }, bytes_per_texel)
+                })
+                .collect();
+            let tile = insert_tile(&renderer, tile_key(kind, 1), &texels)?;
+
+            let (left, top) = (7, 11);
+            let tile_size = TILE_SIZE as f32;
+            let scene = scene_of([sprite(
+                kind,
+                tile,
+                bounds(left as f32, top as f32, tile_size, tile_size),
+                gpui::white(),
+                TransformationMatrix::unit(),
+            )]);
+            renderer.render(&scene, BLACK)?;
+            let image = image(&renderer)?;
+            for (index, pixel) in image.pixels().iter().enumerate() {
+                let (x, y) = (index % 64, index / 64);
+                let is_inside =
+                    (left..left + TILE_SIZE).contains(&x) && (top..top + TILE_SIZE).contains(&y);
+                let is_covered = is_inside && is_covered[(y - top) * TILE_SIZE + (x - left)];
+                let expected = if is_covered { 255 } else { 0 };
+                assert_eq!(pixel[..3], [expected; 3], "{kind:?} at {x}, {y}");
+            }
+        }
+        Ok(())
     }
 }

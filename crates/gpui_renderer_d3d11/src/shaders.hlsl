@@ -109,11 +109,9 @@ float4 to_device_position(float2 unit_vertex, Bounds bounds) {
     return to_device_position_impl(position);
 }
 
-float quad_depth(uint quad_id) {
-    return saturate(float(quad_id + 1u) * depth_scale);
+float quad_depth(uint order) {
+    return saturate(float(order + 1u) * depth_scale);
 }
-
-static const float4 CULLED_POSITION = float4(0.0, 0.0, 0.0, 1.0);
 
 float4 distance_from_clip_rect_impl(float2 position, Bounds clip_bounds) {
     float2 tl = position - clip_bounds.origin;
@@ -467,6 +465,7 @@ float quarter_ellipse_sdf(float2 pt, float2 radii) {
 */
 
 struct Quad {
+    // The quad's position among all of the quads in the scene.
     uint order;
     uint border_style;
     Bounds bounds;
@@ -536,25 +535,10 @@ Quad quad_from_fragment_input(QuadFragmentInput input) {
     return quad;
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
-bool is_opaque_rectangle(Quad quad) {
-    return quad.background.tag == 0u
-        && quad.background.solid.a >= 1.0
-        && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
-}
-
 StructuredBuffer<Quad> quads: register(t1);
 
 QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    uint quad_id = batch_start_index + instance_id;
-    Quad quad = quads[quad_id];
-
-    if (is_opaque_rectangle(quad)) {
-        QuadFragmentInput culled = (QuadFragmentInput)0;
-        culled.position = CULLED_POSITION;
-        return culled;
-    }
+    Quad quad = quads[batch_start_index + instance_id];
 
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
@@ -564,7 +548,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 
     QuadFragmentInput output;
     output.position = device_position;
-    output.position.z = quad_depth(quad_id);
+    output.position.z = quad_depth(quad.order);
     output.border_color = border_color;
     output.simple = !is_shaped(quad) && quad.background.tag == 0u;
     output.background = prepare_background(quad.background);
@@ -873,21 +857,14 @@ struct OpaqueQuadFragmentInput {
 };
 
 OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    uint quad_id = batch_start_index - instance_id;
-    Quad quad = quads[quad_id];
-
-    OpaqueQuadFragmentInput output;
-    if (!is_opaque_rectangle(quad)) {
-        output.position = CULLED_POSITION;
-        output.color = float4(0.0, 0.0, 0.0, 0.0);
-        return output;
-    }
+    Quad quad = quads[batch_start_index + instance_id];
 
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     ClippedVertex vertex = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
 
+    OpaqueQuadFragmentInput output;
     output.position = to_device_position_impl(vertex.position);
-    output.position.z = quad_depth(quad_id);
+    output.position.z = quad_depth(quad.order);
     output.color = hsla_to_rgba(quad.background.solid);
     return output;
 }
