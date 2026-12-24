@@ -1,6 +1,6 @@
 use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL, HWND, POINT},
@@ -24,31 +24,30 @@ use gpui::{
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
-static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
+static CLIPBOARD_HASH_FORMAT: LazyLock<Option<u32>> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
-static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
+static CLIPBOARD_METADATA_FORMAT: LazyLock<Option<u32>> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
-static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
+static CLIPBOARD_PNG_FORMAT: LazyLock<Option<u32>> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
 
-static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
+static CLIPBOARD_GIF_FORMAT: LazyLock<Option<u32>> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GIF")));
-static CLIPBOARD_JPEG_FORMAT: LazyLock<u32> =
+static CLIPBOARD_JPEG_FORMAT: LazyLock<Option<u32>> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
 
 fn image_format_id(format: &ImageFormat) -> Result<u32> {
-    match format.mime_type() {
-        "image/png" => Ok(*CLIPBOARD_PNG_FORMAT),
-        "image/gif" => Ok(*CLIPBOARD_GIF_FORMAT),
-        "image/jpeg" => Ok(*CLIPBOARD_JPEG_FORMAT),
+    let mime = format.mime_type();
+    let id = match mime {
+        "image/png" => *CLIPBOARD_PNG_FORMAT,
+        "image/gif" => *CLIPBOARD_GIF_FORMAT,
+        "image/jpeg" => *CLIPBOARD_JPEG_FORMAT,
         mime => {
             let name = windows::core::HSTRING::from(mime);
-            // SAFETY: `name` owns the null-terminated UTF-16 string for the call.
-            let id = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
-            anyhow::ensure!(id != 0, "could not register clipboard format {mime}");
-            Ok(id)
+            register_clipboard_format(PCWSTR(name.as_ptr()))
         }
-    }
+    };
+    id.with_context(|| format!("no clipboard format for {mime}"))
 }
 
 fn image_format(id: u32) -> Option<ImageFormat> {
@@ -58,13 +57,13 @@ fn image_format(id: u32) -> Option<ImageFormat> {
     if id < 0xc000 {
         return None;
     }
-    if id == *CLIPBOARD_PNG_FORMAT {
+    if Some(id) == *CLIPBOARD_PNG_FORMAT {
         return Some(ImageFormat::PNG);
     }
-    if id == *CLIPBOARD_GIF_FORMAT {
+    if Some(id) == *CLIPBOARD_GIF_FORMAT {
         return Some(ImageFormat::GIF);
     }
-    if id == *CLIPBOARD_JPEG_FORMAT {
+    if Some(id) == *CLIPBOARD_JPEG_FORMAT {
         return Some(ImageFormat::JPEG);
     }
     let mut buffer = [0u16; 256];
@@ -74,20 +73,27 @@ fn image_format(id: u32) -> Option<ImageFormat> {
     ImageFormat::from_mime_type(&name)
 }
 
-fn register_clipboard_format(format: PCWSTR) -> u32 {
-    let ret = unsafe { RegisterClipboardFormatW(format) };
-    if ret == 0 {
-        panic!(
-            "Error when registering clipboard format: {}",
-            std::io::Error::last_os_error()
+/// Returns `None` if Windows can't register the format. All apps in a session
+/// share one table for these names, and it can be full.
+fn register_clipboard_format(format: PCWSTR) -> Option<u32> {
+    // SAFETY: Callers pass a null-terminated UTF-16 string that outlives the call.
+    let id = unsafe { RegisterClipboardFormatW(format) };
+    if id == 0 {
+        log::error!(
+            "Failed to register clipboard format {}: {}",
+            // SAFETY: As above.
+            unsafe { format.display() },
+            windows::core::Error::from_thread()
         );
+        return None;
     }
     log::debug!(
         "Registered clipboard format {} as {}",
+        // SAFETY: As above.
         unsafe { format.display() },
-        ret
+        id
     );
-    ret
+    Some(id)
 }
 
 fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
@@ -190,8 +196,10 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     if let Some(index) = file_index {
         formats.insert(index, (CF_HDROP.0 as u32, paths.into_global()?));
     }
-    if let Some(png) = png_fallback(item) {
-        formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
+    if let Some(png_format) = *CLIPBOARD_PNG_FORMAT
+        && let Some(png) = png_fallback(item)
+    {
+        formats.push((png_format, global_bytes(&png)?));
     }
     Ok(formats)
 }
@@ -363,12 +371,15 @@ fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>
         .collect_vec();
     formats.push((CF_UNICODETEXT.0 as u32, global_bytes(&wide)?));
 
-    if let Some(metadata) = item.metadata.as_ref() {
+    if let Some(metadata) = item.metadata.as_ref()
+        && let Some(hash_format) = *CLIPBOARD_HASH_FORMAT
+        && let Some(metadata_format) = *CLIPBOARD_METADATA_FORMAT
+    {
         let hash_bytes = ClipboardString::text_hash(&text).to_ne_bytes();
-        formats.push((*CLIPBOARD_HASH_FORMAT, global_bytes(&hash_bytes)?));
+        formats.push((hash_format, global_bytes(&hash_bytes)?));
 
         let wide: Vec<u16> = metadata.encode_utf16().chain(Some(0)).collect_vec();
-        formats.push((*CLIPBOARD_METADATA_FORMAT, global_bytes(&wide)?));
+        formats.push((metadata_format, global_bytes(&wide)?));
     }
     Ok(())
 }
@@ -381,13 +392,13 @@ fn read_string() -> Option<ClipboardEntry> {
 }
 
 fn read_clipboard_metadata(text: &str) -> Option<String> {
-    let locked = get_clipboard_data(*CLIPBOARD_HASH_FORMAT)?;
+    let locked = get_clipboard_data((*CLIPBOARD_HASH_FORMAT)?)?;
     let hash_bytes: [u8; 8] = locked.as_bytes().get(..8)?.try_into().ok()?;
     let hash = u64::from_ne_bytes(hash_bytes);
     if hash != ClipboardString::text_hash(text) {
         return None;
     }
-    get_clipboard_string(*CLIPBOARD_METADATA_FORMAT)
+    get_clipboard_string((*CLIPBOARD_METADATA_FORMAT)?)
 }
 
 fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
@@ -546,10 +557,10 @@ mod tests {
             formats.iter().map(|(id, _)| *id).collect_vec(),
             [
                 CF_UNICODETEXT.0 as u32,
-                *CLIPBOARD_HASH_FORMAT,
-                *CLIPBOARD_METADATA_FORMAT,
+                CLIPBOARD_HASH_FORMAT.unwrap(),
+                CLIPBOARD_METADATA_FORMAT.unwrap(),
                 CF_HDROP.0 as u32,
-                *CLIPBOARD_PNG_FORMAT,
+                CLIPBOARD_PNG_FORMAT.unwrap(),
             ]
         );
         let mut names = Vec::new();
@@ -616,7 +627,7 @@ mod tests {
         let formats = vec![
             (CF_UNICODETEXT.0 as u32, Allocation(&freed[0])),
             (CF_HDROP.0 as u32, Allocation(&freed[1])),
-            (*CLIPBOARD_PNG_FORMAT, Allocation(&freed[2])),
+            (CLIPBOARD_PNG_FORMAT.unwrap(), Allocation(&freed[2])),
         ];
         let mut attempted = Vec::new();
         let result = publish_formats(formats, |format, _| {
@@ -817,6 +828,12 @@ mod tests {
             assert_eq!(image_format(id), Some(format));
         }
         assert_eq!(image_format(CF_DIB.0 as u32), Some(ImageFormat::BMP));
-        assert_eq!(image_format(*CLIPBOARD_METADATA_FORMAT), None);
+        assert_eq!(image_format(CLIPBOARD_METADATA_FORMAT.unwrap()), None);
+    }
+
+    #[test]
+    fn failing_to_register_a_format_does_not_panic() {
+        // Windows rejects an empty name, as it does any name once its table is full.
+        assert_eq!(register_clipboard_format(windows::core::w!("")), None);
     }
 }
