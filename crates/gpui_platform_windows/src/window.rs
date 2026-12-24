@@ -514,8 +514,28 @@ impl WindowsWindowInner {
         let adapter = a11y.adapter.borrow_mut();
         gpui_util::defer(move || {
             drop(adapter);
-            a11y.flush_pending_focus();
+            a11y.apply_pending();
         })
+    }
+
+    /// Replaces the accessibility tree with a window that has one button.
+    #[cfg(test)]
+    pub(crate) fn show_button_to_screen_readers(&self) {
+        let (window_id, button_id) = (accesskit::NodeId(0), accesskit::NodeId(1));
+        let mut window = accesskit::Node::new(accesskit::Role::Window);
+        window.push_child(button_id);
+        let mut button = accesskit::Node::new(accesskit::Role::Button);
+        button.set_label("button");
+        button.set_bounds(accesskit::Rect::new(10., 20., 110., 60.));
+        let events = self.state.a11y.with_adapter(|a11y| {
+            a11y.adapter.update_if_active(|| accesskit::TreeUpdate {
+                nodes: vec![(window_id, window), (button_id, button)],
+                tree: None,
+                tree_id: accesskit::TreeId::ROOT,
+                focus: window_id,
+            })
+        });
+        events.unwrap().raise();
     }
 
     pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
@@ -1672,16 +1692,32 @@ impl PlatformWindow for WindowsWindow {
 struct A11yState {
     adapter: RefCell<Option<A11yAdapter>>,
     pending_focus: Cell<Option<bool>>,
+    closed: Cell<bool>,
 }
 
 impl A11yState {
     fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
-        self.flush_pending_focus();
+        self.apply_pending();
         result
     }
 
-    fn flush_pending_focus(&self) {
+    /// Drops the adapter, so UI Automation clients that still hold an element are told it
+    /// is gone. If AccessKit has to work out where the element is once the HWND is invalid,
+    /// `client_top_left` in accesskit_windows panics inside a COM call and aborts the
+    /// process. A call already in progress can still do that, which only AccessKit can fix.
+    fn close(&self) {
+        self.closed.set(true);
+        // An outer borrow drops the adapter on return.
+        if let Ok(mut adapter) = self.adapter.try_borrow_mut() {
+            adapter.take();
+        }
+    }
+
+    fn apply_pending(&self) {
+        if self.closed.get() {
+            self.close();
+        }
         if let Some(focused) = self.pending_focus.take() {
             self.update_window_focus(focused);
         }

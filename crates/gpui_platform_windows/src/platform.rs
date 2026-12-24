@@ -2261,6 +2261,137 @@ mod tests {
         Ok(())
     }
 
+    /// A screen reader that asks where an element is just after the window closed gets an
+    /// error. AccessKit aborts the process if it still tries to answer.
+    #[test]
+    fn test_closed_window_is_unavailable_to_screen_readers() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        use anyhow::Context as _;
+        use futures::{StreamExt as _, channel::mpsc::UnboundedSender};
+        use gpui::{Application, Empty, QuitMode, WindowOptions, prelude::*};
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, RECT},
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance},
+            System::Variant::VARIANT,
+            UI::{
+                Accessibility::{
+                    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_E_ELEMENTNOTAVAILABLE,
+                    UIA_NamePropertyId,
+                },
+                WindowsAndMessaging::DestroyWindow,
+            },
+        };
+
+        use super::WindowsPlatform;
+        use crate::util::ComApartment;
+
+        /// Reads the bounds of an element from another thread, as screen readers do, while
+        /// the window is open and again once it is closed. After each step this waits for
+        /// the UI thread to take its turn.
+        fn screen_reader_reads_bounds(
+            hwnd: isize,
+            done: UnboundedSender<()>,
+            turn: mpsc::Receiver<()>,
+        ) -> anyhow::Result<(RECT, windows::core::Result<RECT>)> {
+            let _com = ComApartment::new(COINIT_MULTITHREADED)?;
+            // SAFETY: COM is initialized on this thread, which owns these interfaces.
+            unsafe {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                let window = automation.ElementFromHandle(HWND(hwnd as _))?;
+                done.unbounded_send(())?;
+                turn.recv()?;
+                let is_button = automation
+                    .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("button"))?;
+                let button = window.FindFirst(TreeScope_Descendants, &is_button)?;
+                let open = button.CurrentBoundingRectangle()?;
+                done.unbounded_send(())?;
+                turn.recv()?;
+                Ok((open, button.CurrentBoundingRectangle()))
+            }
+        }
+
+        let _desktop = WindowsPlatform::lock_desktop_for_test();
+        let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform.clone())
+            .with_quit_mode(QuitMode::Explicit)
+            .run({
+                let outcome = outcome.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| {
+                        let result = async {
+                            let mut results = Vec::new();
+                            for adapter_in_use in [false, true] {
+                                let options = WindowOptions {
+                                    show: false,
+                                    focus: false,
+                                    ..Default::default()
+                                };
+                                let window = cx
+                                    .update(|cx| cx.open_window(options, |_, cx| cx.new(|_| Empty)))
+                                    .await?;
+                                let hwnd = window.update(cx, |_, window, _| {
+                                    match window.window_handle().map(|handle| handle.as_raw()) {
+                                        Ok(RawWindowHandle::Win32(handle)) => {
+                                            Some(handle.hwnd.get())
+                                        }
+                                        _ => None,
+                                    }
+                                })?;
+                                let hwnd = hwnd.context("window has no HWND")?;
+                                // Keeps the window's state alive after its HWND is gone, as a
+                                // message handler further up the stack does.
+                                let inner = platform
+                                    .window_for_test(HWND(hwnd as _))
+                                    .context("no window state for the HWND")?;
+                                let (done_tx, mut done) = futures::channel::mpsc::unbounded();
+                                let (turn, turn_rx) = mpsc::channel();
+                                let reader = cx
+                                    .background_executor()
+                                    .dedicated()
+                                    .name("screen-reader")
+                                    .spawn(move |_| async move {
+                                        screen_reader_reads_bounds(hwnd, done_tx, turn_rx)
+                                    });
+                                if done.next().await.is_some() {
+                                    inner.show_button_to_screen_readers();
+                                    turn.send(())?;
+                                }
+                                if done.next().await.is_some() {
+                                    let in_use =
+                                        adapter_in_use.then(|| inner.hold_accessibility_adapter());
+                                    // SAFETY: This thread owns the window just opened.
+                                    unsafe { DestroyWindow(HWND(hwnd as _)) }?;
+                                    drop(in_use);
+                                    turn.send(())?;
+                                }
+                                results.push(reader.await?);
+                            }
+                            anyhow::Ok(results)
+                        }
+                        .await;
+                        *outcome.borrow_mut() = Some(result);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+
+        let results = outcome.take().context("launch task did not run")??;
+        assert_eq!(results.len(), 2);
+        for (open, closed) in results {
+            assert_eq!((open.right - open.left, open.bottom - open.top), (100, 40));
+            assert_eq!(
+                closed.unwrap_err().code().0 as u32,
+                UIA_E_ELEMENTNOTAVAILABLE
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(

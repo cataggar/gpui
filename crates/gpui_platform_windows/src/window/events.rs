@@ -306,6 +306,7 @@ impl WindowsWindowInner {
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.
         unsafe { RevokeDragDrop(self.hwnd) }.log_err();
+        self.state.a11y.close();
         let callback = { self.state.callbacks.close.take() };
         if let Some(owner) = self.modal_owner {
             // SAFETY: The dialog is being destroyed before its native owner.
