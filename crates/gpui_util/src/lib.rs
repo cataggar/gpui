@@ -212,6 +212,7 @@ pub fn post_inc<T: From<u8> + AddAssign<T> + Copy>(value: &mut T) -> T {
 ///
 /// `PartialEq` for `f32` treats `0.0` and `-0.0` as equal, so a hash built on
 /// `to_bits` has to collapse them as well or equal keys land in different buckets.
+#[inline]
 pub fn canonical_float_bits(value: f32) -> u32 {
     if value == 0.0 {
         0.0f32.to_bits()

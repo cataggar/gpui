@@ -699,24 +699,26 @@ impl Primitive {
         }
     }
 
-    fn transformation(&self) -> TransformationMatrix {
+    fn transformation(&self) -> Option<&TransformationMatrix> {
         match self {
-            Primitive::MonochromeSprite(sprite) => sprite.transformation,
-            Primitive::SubpixelSprite(sprite) => sprite.transformation,
+            Primitive::MonochromeSprite(sprite) => Some(&sprite.transformation),
+            Primitive::SubpixelSprite(sprite) => Some(&sprite.transformation),
             Primitive::Shadow(_)
             | Primitive::Quad(_)
             | Primitive::Path(_)
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
-            | Primitive::NativeView(_) => TransformationMatrix::unit(),
+            | Primitive::NativeView(_) => None,
         }
     }
 
     pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
-            .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+        let bounds = match self.transformation() {
+            Some(transformation) => transformation.transform_bounds(*self.bounds()),
+            None => *self.bounds(),
+        };
+        bounds.intersect(&self.content_mask().bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
@@ -1376,7 +1378,7 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{AtlasTextureId, AtlasTextureKind, TileId, point, size};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1403,6 +1405,40 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
         }
+    }
+
+    #[test]
+    fn sprites_are_clipped_where_their_transformation_puts_them() {
+        let sprite = |transformation| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            color: Hsla::default(),
+            transformation,
+        };
+        let clipped = |transformation| Primitive::from(sprite(transformation)).clipped_bounds();
+        let moved =
+            |x| TransformationMatrix::unit().translate(point(ScaledPixels(x), ScaledPixels(0.)));
+
+        assert_eq!(clipped(TransformationMatrix::unit()), square(0.));
+        assert_eq!(
+            clipped(moved(4.)),
+            Bounds {
+                origin: point(ScaledPixels(4.), ScaledPixels(0.)),
+                size: size(ScaledPixels(6.), ScaledPixels(10.)),
+            }
+        );
+        assert!(clipped(moved(20.)).is_empty());
     }
 
     #[test]

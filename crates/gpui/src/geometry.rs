@@ -150,6 +150,7 @@ impl<T: Clone + Debug + Default + PartialEq> Point<T> {
     /// assert_eq!(p_float, Point { x: 3.0, y: 4.0 });
     /// ```
     #[must_use]
+    #[inline]
     pub fn map<U: Clone + Debug + Default + PartialEq>(&self, f: impl Fn(T) -> U) -> Point<U> {
         Point {
             x: f(self.x.clone()),
@@ -161,6 +162,7 @@ impl<T: Clone + Debug + Default + PartialEq> Point<T> {
 impl<T: Clone + Debug + Default + PartialEq> Along for Point<T> {
     type Unit = T;
 
+    #[inline]
     fn along(&self, axis: Axis) -> T {
         match axis {
             Axis::Horizontal => self.x.clone(),
@@ -198,6 +200,7 @@ impl Point<Pixels> {
     /// let scaled_p = p.scale(1.5);
     /// assert_eq!(scaled_p, Point { x: ScaledPixels::from(15.0), y: ScaledPixels::from(30.0) });
     /// ```
+    #[inline]
     pub fn scale(&self, factor: f32) -> Point<ScaledPixels> {
         Point {
             x: self.x.scale(factor),
@@ -239,6 +242,7 @@ where
 {
     type Output = Point<T>;
 
+    #[inline]
     fn mul(self, rhs: Rhs) -> Self::Output {
         Point {
             x: self.x * rhs.clone(),
@@ -265,6 +269,7 @@ where
 {
     type Output = Self;
 
+    #[inline]
     fn div(self, rhs: S) -> Self::Output {
         Self {
             x: self.x / rhs.clone(),
@@ -292,6 +297,7 @@ where
     /// let max_point = p1.max(&p2);
     /// assert_eq!(max_point, Point { x: 5, y: 7 });
     /// ```
+    #[inline]
     pub fn max(&self, other: &Self) -> Self {
         Point {
             x: if self.x > other.x {
@@ -322,6 +328,7 @@ where
     /// let min_point = p1.min(&p2);
     /// assert_eq!(min_point, Point { x: 3, y: 2 });
     /// ```
+    #[inline]
     pub fn min(&self, other: &Self) -> Self {
         Point {
             x: if self.x <= other.x {
@@ -363,6 +370,7 @@ where
     /// let clamped_p_out_of_bounds = p_out_of_bounds.clamp(&min, &max);
     /// assert_eq!(clamped_p_out_of_bounds, Point { x: 0, y: 25 });
     /// ```
+    #[inline]
     pub fn clamp(&self, min: &Self, max: &Self) -> Self {
         self.max(min).min(max)
     }
@@ -401,6 +409,7 @@ pub struct Size<T: Clone + Debug + Default + PartialEq> {
 
 impl<T: Clone + Debug + Default + PartialEq> Size<T> {
     /// Create a new Size, a synonym for [`size`]
+    #[inline]
     pub fn new(width: T, height: T) -> Self {
         size(width, height)
     }
@@ -450,6 +459,7 @@ where
     /// let my_new_size = my_size.map(|dimension| dimension as f32 * 1.5);
     /// assert_eq!(my_new_size, Size { width: 15.0, height: 30.0 });
     /// ```
+    #[inline]
     pub fn map<U>(&self, f: impl Fn(T) -> U) -> Size<U>
     where
         U: Clone + Debug + Default + PartialEq,
@@ -493,6 +503,7 @@ impl Size<Pixels> {
     /// let scaled_size = size.scale(2.0);
     /// assert_eq!(scaled_size, Size { width: ScaledPixels::from(200.0), height: ScaledPixels::from(100.0) });
     /// ```
+    #[inline]
     pub fn scale(&self, factor: f32) -> Size<ScaledPixels> {
         Size {
             width: self.width.scale(factor),
@@ -507,6 +518,7 @@ where
 {
     type Unit = T;
 
+    #[inline]
     fn along(&self, axis: Axis) -> T {
         match axis {
             Axis::Horizontal => self.width.clone(),
@@ -548,6 +560,7 @@ where
     /// let max_size = size1.max(&size2);
     /// assert_eq!(max_size, Size { width: 50, height: 40 });
     /// ```
+    #[inline]
     pub fn max(&self, other: &Self) -> Self {
         Size {
             width: if self.width >= other.width {
@@ -578,6 +591,7 @@ where
     /// let min_size = size1.min(&size2);
     /// assert_eq!(min_size, Size { width: 30, height: 20 });
     /// ```
+    #[inline]
     pub fn min(&self, other: &Self) -> Self {
         Size {
             width: if self.width >= other.width {
@@ -601,6 +615,7 @@ where
 {
     type Output = Size<Rhs>;
 
+    #[inline]
     fn mul(self, rhs: Rhs) -> Self::Output {
         Size {
             width: self.width * rhs.clone(),
@@ -748,6 +763,7 @@ where
     /// # Returns
     ///
     /// Returns a `Bounds<T>` that has the given origin and size.
+    #[inline]
     pub fn new(origin: Point<T>, size: Size<T>) -> Self {
         Bounds { origin, size }
     }
@@ -784,6 +800,7 @@ where
     /// assert_eq!(bounds.size.width, 10);
     /// assert_eq!(bounds.size.height, 10);
     /// ```
+    #[inline]
     pub fn from_corners(top_left: Point<T>, bottom_right: Point<T>) -> Self {
         let origin = Point {
             x: top_left.x.clone(),
@@ -928,6 +945,7 @@ where
     /// assert_eq!(bounds1.intersects(&bounds2), true); // Overlapping bounds
     /// assert_eq!(bounds1.intersects(&bounds3), false); // Non-overlapping bounds
     /// ```
+    #[inline]
     pub fn intersects(&self, other: &Bounds<T>) -> bool {
         let my_lower_right = self.bottom_right();
         let their_lower_right = other.bottom_right();
@@ -1106,6 +1124,7 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     ///     size: Size { width: 5, height: 5 },
     /// });
     /// ```
+    #[inline]
     pub fn intersect(&self, other: &Self) -> Self {
         let upper_left = self.origin.max(&other.origin);
         let bottom_right = self
@@ -1148,6 +1167,7 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     ///     size: Size { width: 20, height: 20 },
     /// });
     /// ```
+    #[inline]
     pub fn union(&self, other: &Self) -> Self {
         let top_left = self.origin.min(&other.origin);
         let bottom_right = self.bottom_right().max(&other.bottom_right());
@@ -1175,6 +1195,7 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     /// assert_eq!(bounds.join(&empty), bounds);
     /// assert_eq!(empty.join(&bounds), bounds);
     /// ```
+    #[inline]
     pub fn join(&self, other: &Self) -> Self {
         if self.is_empty() {
             other.clone()
@@ -1209,6 +1230,7 @@ where
 {
     type Output = Bounds<Rhs>;
 
+    #[inline]
     fn mul(self, rhs: Rhs) -> Self::Output {
         Bounds {
             origin: self.origin * rhs.clone(),
@@ -1236,6 +1258,7 @@ where
 {
     type Output = Self;
 
+    #[inline]
     fn div(self, rhs: S) -> Self {
         Self {
             origin: self.origin / rhs.clone(),
@@ -1250,6 +1273,7 @@ where
 {
     type Output = Self;
 
+    #[inline]
     fn add(self, rhs: Point<T>) -> Self {
         Self {
             origin: self.origin + rhs,
@@ -1264,6 +1288,7 @@ where
 {
     type Output = Self;
 
+    #[inline]
     fn sub(self, rhs: Point<T>) -> Self {
         Self {
             origin: self.origin - rhs,
@@ -1290,6 +1315,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the y-coordinate of the top edge of the bounds.
+    #[inline]
     pub fn top(&self) -> T {
         self.origin.y.clone()
     }
@@ -1299,6 +1325,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the y-coordinate of the bottom edge of the bounds.
+    #[inline]
     pub fn bottom(&self) -> T {
         self.origin.y.clone() + self.size.height.clone()
     }
@@ -1308,6 +1335,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the x-coordinate of the left edge of the bounds.
+    #[inline]
     pub fn left(&self) -> T {
         self.origin.x.clone()
     }
@@ -1317,6 +1345,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the x-coordinate of the right edge of the bounds.
+    #[inline]
     pub fn right(&self) -> T {
         self.origin.x.clone() + self.size.width.clone()
     }
@@ -1338,6 +1367,7 @@ where
     /// let top_right = bounds.top_right();
     /// assert_eq!(top_right, Point { x: 10, y: 0 });
     /// ```
+    #[inline]
     pub fn top_right(&self) -> Point<T> {
         Point {
             x: self.origin.x.clone() + self.size.width.clone(),
@@ -1362,6 +1392,7 @@ where
     /// let bottom_right = bounds.bottom_right();
     /// assert_eq!(bottom_right, Point { x: 10, y: 20 });
     /// ```
+    #[inline]
     pub fn bottom_right(&self) -> Point<T> {
         Point {
             x: self.origin.x.clone() + self.size.width.clone(),
@@ -1386,6 +1417,7 @@ where
     /// let bottom_left = bounds.bottom_left();
     /// assert_eq!(bottom_left, Point { x: 0, y: 20 });
     /// ```
+    #[inline]
     pub fn bottom_left(&self) -> Point<T> {
         Point {
             x: self.origin.x.clone(),
@@ -1462,6 +1494,7 @@ where
     /// assert!(bounds.contains(&inside_point));
     /// assert!(!bounds.contains(&outside_point));
     /// ```
+    #[inline]
     pub fn contains(&self, point: &Point<T>) -> bool {
         point.x >= self.origin.x
             && point.x < self.origin.x.clone() + self.size.width.clone()
@@ -1536,6 +1569,7 @@ where
     ///     size: Size { width: 15.0, height: 30.0 },
     /// });
     /// ```
+    #[inline]
     pub fn map<U>(&self, f: impl Fn(T) -> U) -> Bounds<U>
     where
         U: Clone + Debug + Default + PartialEq,
@@ -1618,6 +1652,7 @@ impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Bounds<T> {
     ///
     /// Returns `true` if either the width or the height of the bounds is less than or equal to zero, indicating an empty area.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size.width <= T::default() || self.size.height <= T::default()
     }
@@ -1692,6 +1727,7 @@ impl Bounds<Pixels> {
     ///     },
     /// });
     /// ```
+    #[inline]
     pub fn scale(&self, factor: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: self.origin.scale(factor),
@@ -2139,6 +2175,7 @@ impl Edges<Pixels> {
     /// assert_eq!(scaled_edges.bottom, ScaledPixels::from(60.0));
     /// assert_eq!(scaled_edges.left, ScaledPixels::from(80.0));
     /// ```
+    #[inline]
     pub fn scale(&self, factor: f32) -> Edges<ScaledPixels> {
         Edges {
             top: self.top.scale(factor),
@@ -2164,6 +2201,7 @@ where
 {
     type Unit = T;
 
+    #[inline]
     fn along(&self, axis: Axis) -> Self::Unit {
         match axis {
             Axis::Horizontal => self.left.clone() + self.right.clone(),
@@ -2486,6 +2524,7 @@ impl Corners<Pixels> {
     /// assert_eq!(scaled_corners.bottom_left, ScaledPixels::from(80.0));
     /// ```
     #[must_use]
+    #[inline]
     pub fn scale(&self, factor: f32) -> Corners<ScaledPixels> {
         Corners {
             top_left: self.top_left.scale(factor),
@@ -2778,12 +2817,14 @@ impl PrecisePixels {
 }
 
 impl From<Pixels> for PrecisePixels {
+    #[inline]
     fn from(value: Pixels) -> Self {
         Self(value.to_f64())
     }
 }
 
 impl From<PrecisePixels> for Pixels {
+    #[inline]
     fn from(value: PrecisePixels) -> Self {
         Self::from(value.0)
     }
@@ -2792,6 +2833,7 @@ impl From<PrecisePixels> for Pixels {
 impl Mul<usize> for PrecisePixels {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: usize) -> Self {
         Self(self.0 * rhs as f64)
     }
@@ -2800,6 +2842,7 @@ impl Mul<usize> for PrecisePixels {
 impl Div for PrecisePixels {
     type Output = f64;
 
+    #[inline]
     fn div(self, rhs: Self) -> f64 {
         self.0 / rhs.0
     }
@@ -2808,6 +2851,7 @@ impl Div for PrecisePixels {
 impl Div for Pixels {
     type Output = f32;
 
+    #[inline]
     fn div(self, rhs: Self) -> Self::Output {
         self.0 / rhs.0
     }
@@ -2836,6 +2880,7 @@ impl std::ops::Rem for Pixels {
 impl Mul<f32> for Pixels {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: f32) -> Self {
         Self(self.0 * rhs)
     }
@@ -2852,6 +2897,7 @@ impl Mul<Pixels> for f32 {
 impl Mul<usize> for Pixels {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: usize) -> Self {
         self * (rhs as f32)
     }
@@ -2916,6 +2962,7 @@ impl Pixels {
     pub const MIN: Pixels = Pixels(f32::MIN);
 
     /// Returns the raw `f32` value of this `Pixels`.
+    #[inline]
     pub fn as_f32(self) -> f32 {
         self.0
     }
@@ -2931,6 +2978,7 @@ impl Pixels {
     /// # Returns
     ///
     /// Returns a new `Pixels` instance with the floored value.
+    #[inline]
     pub fn floor(&self) -> Self {
         Self(self.0.floor())
     }
@@ -2940,6 +2988,7 @@ impl Pixels {
     /// # Returns
     ///
     /// Returns a new `Pixels` instance with the rounded value.
+    #[inline]
     pub fn round(&self) -> Self {
         Self(self.0.round())
     }
@@ -2949,6 +2998,7 @@ impl Pixels {
     /// # Returns
     ///
     /// Returns a new `Pixels` instance with the ceiling value.
+    #[inline]
     pub fn ceil(&self) -> Self {
         Self(self.0.ceil())
     }
@@ -2962,6 +3012,7 @@ impl Pixels {
     /// The resulting `ScaledPixels` represent the scaled value which can be used for rendering
     /// calculations where display scaling is considered.
     #[must_use]
+    #[inline]
     pub fn scale(&self, factor: f32) -> ScaledPixels {
         ScaledPixels(self.0 * factor)
     }
@@ -2984,6 +3035,7 @@ impl Pixels {
     /// # Returns
     ///
     /// A new `Pixels` instance with the absolute value of the original `Pixels`.
+    #[inline]
     pub fn abs(&self) -> Self {
         Self(self.0.abs())
     }
@@ -3004,17 +3056,20 @@ impl Pixels {
     /// # Returns
     ///
     /// A f64 value of the `Pixels`.
+    #[inline]
     pub fn to_f64(self) -> f64 {
         self.0 as f64
     }
 }
 
 // Match canonical_float_bits: signed zeros compare equal, NaNs retain their bits.
+#[inline]
 pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
 }
 
 impl PartialEq for Pixels {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         canonical_float_bits(self.0) == canonical_float_bits(other.0)
     }
@@ -3023,12 +3078,14 @@ impl PartialEq for Pixels {
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Pixels {
+    #[inline]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         canonical_float_cmp(self.0, other.0)
     }
@@ -3041,12 +3098,14 @@ impl std::hash::Hash for Pixels {
 }
 
 impl From<f64> for Pixels {
+    #[inline]
     fn from(pixels: f64) -> Self {
         Pixels(pixels as f32)
     }
 }
 
 impl From<f32> for Pixels {
+    #[inline]
     fn from(pixels: f32) -> Self {
         Pixels(pixels)
     }
@@ -3083,6 +3142,7 @@ impl From<&Pixels> for u32 {
 }
 
 impl From<u32> for Pixels {
+    #[inline]
     fn from(pixels: u32) -> Self {
         Pixels(pixels as f32)
     }
@@ -3095,6 +3155,7 @@ impl From<Pixels> for usize {
 }
 
 impl From<usize> for Pixels {
+    #[inline]
     fn from(pixels: usize) -> Self {
         Pixels(pixels as f32)
     }
@@ -3255,6 +3316,7 @@ impl ScaledPixels {
 }
 
 impl PartialEq for ScaledPixels {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         canonical_float_bits(self.0) == canonical_float_bits(other.0)
     }
@@ -3263,6 +3325,7 @@ impl PartialEq for ScaledPixels {
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
@@ -3271,6 +3334,7 @@ impl PartialOrd for ScaledPixels {
 // `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
 // changing it must change that too.
 impl Ord for ScaledPixels {
+    #[inline]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         canonical_float_cmp(self.0, other.0)
     }
@@ -3289,6 +3353,7 @@ impl From<ScaledPixels> for DevicePixels {
 }
 
 impl From<DevicePixels> for ScaledPixels {
+    #[inline]
     fn from(device: DevicePixels) -> Self {
         ScaledPixels(device.0 as f32)
     }
@@ -3307,6 +3372,7 @@ impl From<ScaledPixels> for u32 {
 }
 
 impl From<f32> for ScaledPixels {
+    #[inline]
     fn from(pixels: f32) -> Self {
         Self(pixels)
     }
@@ -3315,6 +3381,7 @@ impl From<f32> for ScaledPixels {
 impl Div for ScaledPixels {
     type Output = f32;
 
+    #[inline]
     fn div(self, rhs: Self) -> Self::Output {
         self.0 / rhs.0
     }
@@ -3343,6 +3410,7 @@ impl std::ops::Rem for ScaledPixels {
 impl Mul<f32> for ScaledPixels {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: f32) -> Self {
         Self(self.0 * rhs)
     }
@@ -3359,6 +3427,7 @@ impl Mul<ScaledPixels> for f32 {
 impl Mul<usize> for ScaledPixels {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: usize) -> Self {
         self * (rhs as f32)
     }

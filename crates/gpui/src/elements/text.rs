@@ -611,7 +611,8 @@ struct TextPlacement {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    /// `None` when all of the text has `text_style`, which then determines its only run.
+    runs: Option<Vec<TextRun>>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -678,6 +679,14 @@ impl TextMeasure {
             element_state,
             ..
         } = self;
+        let uniform_run;
+        let runs = match runs {
+            Some(runs) => runs.as_slice(),
+            None => {
+                uniform_run = text_style.to_run(text.len());
+                std::slice::from_ref(&uniform_run)
+            }
+        };
         let font_size = *font_size;
         let line_height = *line_height;
         let available_width = match available_space.width {
@@ -772,7 +781,7 @@ impl TextMeasure {
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()))
+                (text.clone(), Cow::Borrowed(runs))
             } else {
                 line_wrapper.truncate_line(
                     text.clone(),
@@ -783,7 +792,7 @@ impl TextMeasure {
                 )
             }
         } else {
-            (text.clone(), Cow::Borrowed(runs.as_slice()))
+            (text.clone(), Cow::Borrowed(runs))
         };
         // Text that fails to shape is measured as empty.
         let lines = window
@@ -883,11 +892,6 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
-        };
         TextMeasure {
             text,
             runs,
@@ -1552,6 +1556,27 @@ mod tests {
         assert_eq!(lines[1].decoration_runs[0].color, red);
         assert_eq!(lines[1].decoration_runs[1].len as usize, "…".len());
         assert_eq!(lines[1].decoration_runs[1].color, blue);
+    }
+
+    #[crate::test]
+    fn text_without_runs_has_one_style_throughout(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let red = crate::red();
+        let text = StyledText::new("αβγ δ");
+        let layout = text.layout().clone();
+        window.draw(point(px(0.), px(0.)), size(px(160.), px(100.)), |_, _| {
+            div().w_full().text_color(red).child(text)
+        });
+
+        let inner = layout.0.borrow();
+        let [line] = inner.as_ref().unwrap().lines.as_slice() else {
+            panic!("expected one line");
+        };
+        let [run] = line.decoration_runs.as_slice() else {
+            panic!("expected one run");
+        };
+        assert_eq!(run.len as usize, "αβγ δ".len());
+        assert_eq!(run.color, red);
     }
 
     #[crate::test]
