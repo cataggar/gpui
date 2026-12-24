@@ -983,12 +983,6 @@ impl WindowResources {
             ),
         };
         let modal_owner = owner.filter(|_| params.kind == WindowKind::Dialog);
-        if let Some(hwnd) = modal_owner {
-            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
-            unsafe {
-                let _ = EnableWindow(hwnd, false);
-            }
-        }
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -1028,7 +1022,20 @@ impl WindowResources {
         let hwnd = creation_result?;
         let this = this.unwrap();
 
-        register_drag_drop(&this)?;
+        if let Err(error) = register_drag_drop(&this) {
+            // SAFETY: Nothing else owns this HWND yet, and this is its UI thread.
+            unsafe { DestroyWindow(hwnd) }.log_err();
+            return Err(error);
+        }
+        // Only disable the owner once the dialog exists to enable it again.
+        if let Some(owner) = modal_owner
+            && !this.destroyed.get()
+        {
+            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
+            unsafe {
+                let _ = EnableWindow(owner, false);
+            }
+        }
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
@@ -3232,6 +3239,91 @@ mod tests {
             }
             Ok(())
         })?
+    }
+
+    #[test]
+    fn a_dialog_that_fails_to_open_leaves_its_owner_enabled() -> anyhow::Result<()> {
+        use super::{
+            HWND, IDropTarget, IsWindow, IsWindowEnabled, LPARAM, LRESULT, RegisterDragDrop,
+            SW_SHOWNA, SetActiveWindow, ShowWindow, WPARAM, WindowsDragDropHandler,
+        };
+        use gpui::{WindowBounds, WindowKind};
+        use std::rc::Rc;
+        use windows::Win32::{
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                CallNextHookEx, HCBT_CREATEWND, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT,
+            },
+        };
+
+        enum Failure {
+            Creation,
+            DropTarget(IDropTarget),
+        }
+
+        thread_local! {
+            static NEXT_FAILURE: Cell<Option<Failure>> = const { Cell::new(None) };
+            static FAILED_WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+        }
+
+        extern "system" fn fail_next_window(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if code == HCBT_CREATEWND as i32
+                && let Some(failure) = NEXT_FAILURE.take()
+            {
+                let hwnd = HWND(wparam.0 as _);
+                FAILED_WINDOW.set(hwnd);
+                match failure {
+                    // Tells Windows not to create the window.
+                    Failure::Creation => return LRESULT(1),
+                    // A window accepts only one drop target, so the next one fails.
+                    Failure::DropTarget(target) => {
+                        // SAFETY: Windows is creating this HWND on the current thread.
+                        unsafe { RegisterDragDrop(hwnd, &target) }.unwrap()
+                    }
+                }
+            }
+            // SAFETY: Pass on the arguments this hook was called with.
+            unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        }
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, owner, _| {
+                // SAFETY: The hook only runs on this thread, which removes it below.
+                let hook = unsafe {
+                    SetWindowsHookExW(WH_CBT, Some(fail_next_window), None, GetCurrentThreadId())
+                }?;
+                let _hook = gpui_util::defer(|| {
+                    // SAFETY: The hook was installed above and is removed once.
+                    let _ = unsafe { UnhookWindowsHookEx(hook) };
+                });
+                // SAFETY: The owner belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let target = WindowsDragDropHandler(platform.window_for_test(owner).unwrap());
+                for failure in [Failure::Creation, Failure::DropTarget(target.into())] {
+                    NEXT_FAILURE.set(Some(failure));
+                    let dialog = open_on_private_desktop(cx, WindowKind::Dialog).await;
+                    anyhow::ensure!(dialog.is_err(), "the dialog opened");
+                    // SAFETY: These only query HWNDs of this thread.
+                    unsafe {
+                        anyhow::ensure!(IsWindowEnabled(owner).as_bool(), "owner is disabled");
+                        let failed = Some(FAILED_WINDOW.get());
+                        anyhow::ensure!(!IsWindow(failed).as_bool(), "leaked the dialog");
+                    }
+                }
+                open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                // SAFETY: This only queries the live owner.
+                anyhow::ensure!(!unsafe { IsWindowEnabled(owner) }.as_bool());
+                Ok(())
+            },
+        )?
     }
 
     #[test]
