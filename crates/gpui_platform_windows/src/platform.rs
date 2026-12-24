@@ -1942,6 +1942,49 @@ mod tests {
     }
 
     #[test]
+    fn a_full_message_queue_does_not_stall_foreground_tasks() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_NULL,
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let completed = Rc::new(Cell::new(0));
+        let enqueue = || {
+            let completed = completed.clone();
+            platform
+                .foreground_executor
+                .spawn(async move { completed.set(completed.get() + 1) })
+                .detach();
+        };
+        let pump = || {
+            let mut message = MSG::default();
+            // SAFETY: Dispatch only messages removed from this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+        };
+
+        // Creating the platform may have left a wake in the queue.
+        pump();
+        // Windows allows 10,000 messages per queue unless the registry says otherwise.
+        let filled = (0..100_000).any(|_| {
+            // SAFETY: The message goes to this thread and has no payload.
+            unsafe { PostMessageW(None, WM_NULL, Default::default(), Default::default()) }.is_err()
+        });
+        anyhow::ensure!(filled, "the message queue never filled up");
+        enqueue();
+        pump();
+
+        enqueue();
+        pump();
+        assert_eq!(completed.get(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn foreground_wakes_coalesce_across_resize_and_repost_after_yield() -> anyhow::Result<()> {
         use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD as WAKE;
         use std::{cell::Cell, rc::Rc, time::Duration};

@@ -81,9 +81,7 @@ impl ForegroundQueue {
 
         log::debug!("foreground task timeout reached");
         pump_events();
-        if self.dispatcher.post_wake().is_err() {
-            self.dispatcher.wake_posted.store(false, Ordering::Release);
-        }
+        self.dispatcher.post_wake();
     }
 
     fn next_runnable(
@@ -125,15 +123,19 @@ struct WindowsDispatcher {
 }
 
 impl WindowsDispatcher {
-    fn post_wake(&self) -> windows::core::Result<()> {
+    fn post_wake(&self) {
         // SAFETY: The wake carries only scalar values, with no borrowed payload.
-        unsafe {
+        let posted = unsafe {
             PostMessageW(
                 Some(self.platform_window_handle.as_raw()),
                 WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
                 WPARAM(self.validation_number),
                 LPARAM(0),
             )
+        };
+        if posted.log_err().is_none() {
+            // The message queue can be full. Let the next dispatch try again.
+            self.wake_posted.store(false, Ordering::Release);
         }
     }
 
@@ -204,7 +206,7 @@ impl PlatformDispatcher for WindowsDispatcher {
         match self.main_sender.send(priority, runnable) {
             Ok(_) => {
                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
-                    self.post_wake().log_err();
+                    self.post_wake();
                 }
             }
             Err(runnable) => {
