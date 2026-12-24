@@ -1266,6 +1266,10 @@ impl WindowsPlatformInner {
             WM_DISPLAYCHANGE => self.handle_display_change(),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
+            // Installers close every top-level window of an app they want to
+            // stop. Each app window handles that itself, and it may ask the user
+            // first. Losing this window would leave the app unable to run tasks.
+            WM_CLOSE => Some(0),
             _ => None,
         };
         if let Some(result) = handled {
@@ -2011,6 +2015,40 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_platform_window_keeps_foreground_tasks_running() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CLOSE,
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        // SAFETY: The window belongs to this thread, and the message has no payload.
+        let is_open = unsafe {
+            SendMessageW(platform.handle, WM_CLOSE, None, None);
+            IsWindow(Some(platform.handle)).as_bool()
+        };
+        anyhow::ensure!(is_open, "WM_CLOSE destroyed the platform window");
+
+        let completed = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+        let mut message = MSG::default();
+        // SAFETY: Dispatch only messages removed from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        assert!(completed.get());
         Ok(())
     }
 
