@@ -187,6 +187,9 @@ struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     force_render_pending: Cell<bool>,
+    /// Set when Windows may have lost what the window shows, so the next frame must be
+    /// presented in full. This doesn't request a frame.
+    full_redraw_pending: Cell<bool>,
 
     click_state: ClickState,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
@@ -279,6 +282,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            full_redraw_pending: Cell::new(false),
             click_state,
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),
@@ -1123,6 +1127,7 @@ impl PlatformWindow for WindowsWindow {
             "last_visibility": state.last_visibility.get().map(|value| format!("{value:?}")),
             "frame_requested": state.frame_requested.load(Ordering::Relaxed),
             "force_render_pending": state.force_render_pending.get(),
+            "full_redraw_pending": state.full_redraw_pending.get(),
         });
         let hwnd = self.hwnd;
         let native = (!self.destroyed.get()).then(|| {
@@ -2837,6 +2842,64 @@ mod tests {
                 );
                 paint(hwnd)?;
                 anyhow::ensure!(rendered.get(), "the deferred redraw never ran");
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_is_redrawn_fully_after_a_display_or_visibility_change() -> anyhow::Result<()> {
+        use crate::graphics::GraphicsRenderer;
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::WPARAM,
+            Graphics::Gdi::InvalidateRect,
+            UI::WindowsAndMessaging::{
+                SIZE_MINIMIZED, SIZE_RESTORED, SendMessageW, WM_DISPLAYCHANGE, WM_SHOWWINDOW,
+                WM_SIZE,
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, _vsync) =
+                    open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let full_redraws = || match *window.state.renderer.borrow() {
+                    GraphicsRenderer::Unrendered { full_redraws } => full_redraws,
+                    #[cfg(feature = "d3d11")]
+                    GraphicsRenderer::D3D11(_) => unreachable!(),
+                };
+                let draw = || {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe { InvalidateRect(Some(hwnd), None, false) }.ok()?;
+                    paint(hwnd)?;
+                    anyhow::Ok(full_redraws())
+                };
+                draw()?;
+                let mut expected = draw()?;
+                for messages in [
+                    &[(WM_DISPLAYCHANGE, 0)][..],
+                    &[(WM_SHOWWINDOW, 1)],
+                    &[(WM_SIZE, SIZE_MINIMIZED), (WM_SIZE, SIZE_RESTORED)],
+                ] {
+                    for &(message, wparam) in messages {
+                        // SAFETY: The test owns this live HWND, and these messages carry
+                        // no pointers.
+                        unsafe { SendMessageW(hwnd, message, Some(WPARAM(wparam as _)), None) };
+                    }
+                    expected += 1;
+                    let redraws = draw()?;
+                    anyhow::ensure!(redraws == expected, "{messages:?}: {redraws} {expected}");
+                    let redraws = draw()?;
+                    anyhow::ensure!(redraws == expected, "{messages:?} redraws every frame");
+                }
                 Ok(())
             },
         )?

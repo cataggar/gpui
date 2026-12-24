@@ -451,8 +451,9 @@ impl D3D11Renderer {
         Some(())
     }
 
+    /// Returns whether the window shows the frame.
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self) -> Result<bool> {
         let swap_chain = self
             .resources
             .as_ref()
@@ -461,12 +462,14 @@ impl D3D11Renderer {
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
-        if result != S_OK {
+        let is_shown = result == S_OK;
+        if !is_shown {
             // The frame may not have been shown, for example because the window
             // was occluded, in which case the buffers may not have moved on.
             self.damage.reset();
         }
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        Ok(is_shown)
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -1146,6 +1149,13 @@ impl D3D11Renderer {
     /// Resumes drawing after the scene has been rebuilt with the recovered device.
     pub fn mark_drawable(&mut self) {
         self.skip_draws = false;
+        self.redraw_fully();
+    }
+
+    /// Makes the next frame draw and present the whole scene even if nothing changed,
+    /// in case the window no longer shows the last one.
+    pub fn redraw_fully(&mut self) {
+        self.damage.reset();
     }
 }
 
@@ -2510,13 +2520,15 @@ mod tests {
 
     /// Draws a changing picture while leaving out what hasn't changed, and
     /// compares it to drawing every frame from nothing without any shortcuts.
+    /// `present` returns whether the frame was shown.
     fn check_changes(
         devices: &DirectXDevices,
         mut renderer: D3D11Renderer,
-        mut present: impl FnMut(&mut D3D11Renderer) -> Result<()>,
+        mut present: impl FnMut(&mut D3D11Renderer) -> Result<bool>,
     ) -> Result<()> {
         let mut reference = new_offscreen(devices, false)?;
         let (mut unchanged_frames, mut partial_frames) = (0, 0);
+        let (mut shown_frames, mut hidden_frames) = (0, 0);
         // There is only sometimes something behind a rectangle in a sparse picture.
         for (primitive_count, frame_count) in [(3, 600), (60, 200)] {
             let mut picture = Picture::new([&renderer, &reference], primitive_count)?;
@@ -2529,7 +2541,11 @@ mod tests {
                     partial_frames += usize::from(!renderer.visible_scene.quads.is_empty());
                     renderer.visible_scene.clear();
                     shown = Some(image(&renderer)?);
-                    present(&mut renderer)?;
+                    if present(&mut renderer)? {
+                        shown_frames += 1;
+                    } else {
+                        hidden_frames += 1;
+                    }
                 } else {
                     unchanged_frames += 1;
                 }
@@ -2543,9 +2559,14 @@ mod tests {
                 picture.change([&renderer, &reference])?;
             }
         }
-        // Make sure that there were shortcuts to check.
-        assert!(unchanged_frames > 10, "{unchanged_frames} unchanged frames");
-        assert!(partial_frames > 50, "{partial_frames} partial frames");
+        if hidden_frames == 0 {
+            // Make sure that there were shortcuts to check.
+            assert!(unchanged_frames > 10, "{unchanged_frames} unchanged frames");
+            assert!(partial_frames > 50, "{partial_frames} partial frames");
+        } else if shown_frames == 0 {
+            // There is nothing on the screen that a frame could build on.
+            assert_eq!((unchanged_frames, partial_frames), (0, 0));
+        }
         Ok(())
     }
 
@@ -2553,7 +2574,7 @@ mod tests {
     fn changes_look_the_same_as_full_frames() -> Result<()> {
         let devices = DirectXDevices::new()?;
         let renderer = new_offscreen(&devices, true)?;
-        check_changes(&devices, renderer, |_| Ok(()))
+        check_changes(&devices, renderer, |_| Ok(true))
     }
 
     #[test]
@@ -2585,9 +2606,29 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )?
         .draw_like_software(true);
+        // Nothing is shown while the user's session is locked or disconnected.
         check_changes(&devices, renderer, D3D11Renderer::present)?;
         // SAFETY: this thread created the window, and its renderer is gone.
         unsafe { DestroyWindow(hwnd) }?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_redraw_presents_an_unchanged_scene() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let mut renderer = new_offscreen(&devices, true)?;
+        renderer.try_resize(device_size(64, 64))?;
+        let scene = scene_of([rectangle(bounds(8.0, 8.0, 16.0, 16.0), gpui::red()).into()]);
+        assert!(renderer.render_changes(&scene, BLACK)?);
+        let shown = image(&renderer)?;
+        for request in [D3D11Renderer::redraw_fully, D3D11Renderer::mark_drawable] {
+            assert!(!renderer.render_changes(&scene, BLACK)?);
+            // Stands in for whatever else the window might show by now.
+            renderer.render_rows(&Scene::default(), BLACK, 0..64)?;
+            request(&mut renderer);
+            assert!(renderer.render_changes(&scene, BLACK)?);
+            assert!(image(&renderer)? == shown);
+        }
         Ok(())
     }
 

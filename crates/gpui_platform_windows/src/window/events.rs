@@ -1060,6 +1060,7 @@ impl WindowsWindowInner {
     // messages), so report the change after that update completes.
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
+        self.state.full_redraw_pending.set(true);
         let this = self.clone();
         self.resources
             .executor
@@ -1458,6 +1459,7 @@ impl WindowsWindowInner {
     // update completes, as activation does. The state is read at delivery so
     // a burst of messages collapses to the final value.
     fn report_visibility(self: &Rc<Self>) {
+        self.state.full_redraw_pending.set(true);
         if self.state.last_visibility.get().is_none() {
             return;
         }
@@ -1673,6 +1675,9 @@ impl WindowsWindowInner {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
             self.state.renderer.borrow_mut().mark_drawable();
+        }
+        if self.state.full_redraw_pending.take() {
+            self.state.renderer.borrow_mut().redraw_fully();
         }
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
