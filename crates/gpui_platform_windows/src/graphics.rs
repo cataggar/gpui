@@ -60,7 +60,7 @@ impl WindowGraphics {
             #[cfg(not(feature = "d3d11"))]
             Self::D3D11(ref session) => match *session {},
             #[cfg(test)]
-            Self::Unrendered => Ok(GraphicsRenderer::Unrendered),
+            Self::Unrendered => Ok(GraphicsRenderer::Unrendered { full_redraws: 0 }),
         }
     }
 }
@@ -69,7 +69,7 @@ pub(crate) enum GraphicsRenderer {
     #[cfg(feature = "d3d11")]
     D3D11(gpui_renderer_d3d11::D3D11Renderer),
     #[cfg(test)]
-    Unrendered,
+    Unrendered { full_redraws: usize },
 }
 
 impl GraphicsRenderer {
@@ -78,7 +78,7 @@ impl GraphicsRenderer {
         match self {
             Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
             #[cfg(test)]
-            Self::Unrendered => None,
+            Self::Unrendered { .. } => None,
         }
     }
 
@@ -87,7 +87,18 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.mark_drawable(),
             #[cfg(test)]
-            Self::Unrendered => {}
+            Self::Unrendered { .. } => {}
+        }
+    }
+
+    pub(crate) fn redraw_fully(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.redraw_fully(),
+            #[cfg(test)]
+            Self::Unrendered {
+                ref mut full_redraws,
+            } => *full_redraws += 1,
         }
     }
 
@@ -96,7 +107,7 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.resize(_size),
             #[cfg(test)]
-            Self::Unrendered => {}
+            Self::Unrendered { .. } => {}
         }
     }
 
@@ -109,7 +120,7 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
             #[cfg(test)]
-            Self::Unrendered => Ok(()),
+            Self::Unrendered { .. } => Ok(()),
         }
     }
 
@@ -123,7 +134,7 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.render_to_image(_scene, _background),
             #[cfg(test)]
-            Self::Unrendered => anyhow::bail!("Cannot capture an unrendered test window"),
+            Self::Unrendered { .. } => anyhow::bail!("Cannot capture an unrendered test window"),
         }
     }
 
@@ -132,7 +143,7 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.sprite_atlas(),
             #[cfg(test)]
-            Self::Unrendered => Rc::new(gpui::HeadlessAtlas::default()),
+            Self::Unrendered { .. } => Rc::new(gpui::HeadlessAtlas::default()),
         }
     }
 
@@ -141,7 +152,7 @@ impl GraphicsRenderer {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()),
             #[cfg(test)]
-            Self::Unrendered => None,
+            Self::Unrendered { .. } => None,
         }
     }
 }
