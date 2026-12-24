@@ -1,4 +1,4 @@
-use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
+use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -467,12 +467,35 @@ fn log_unsupported_clipboard_formats() {
     }
 }
 
+// Only one process can have the clipboard open. Clipboard managers and Remote
+// Desktop open it for a moment after each change, so a copy or paste right after
+// another one can find it taken. Both are synchronous, so keep the total short.
+const OPEN_ATTEMPTS: usize = 5;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn open_with_retries(
+    mut open: impl FnMut() -> windows::core::Result<()>,
+    mut wait: impl FnMut(),
+) -> windows::core::Result<()> {
+    for _ in 1..OPEN_ATTEMPTS {
+        if open().is_ok() {
+            return Ok(());
+        }
+        wait();
+    }
+    open()
+}
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open(owner: Option<HWND>) -> Option<Self> {
-        // SAFETY: Writers supply the live platform HWND; readers need no owner.
-        match unsafe { OpenClipboard(owner) } {
+        let opened = open_with_retries(
+            // SAFETY: Writers supply the live platform HWND; readers need no owner.
+            || unsafe { OpenClipboard(owner) },
+            || std::thread::sleep(OPEN_RETRY_DELAY),
+        );
+        match opened {
             Ok(()) => Some(Self),
             Err(e) => {
                 log::error!("Failed to open clipboard: {e}");
@@ -723,6 +746,34 @@ mod tests {
         limits.max_frame_bytes = 15;
         let error = crate::wic::convert_to_png(GIF, limits).unwrap_err();
         assert!(error.to_string().contains("canvas exceeds"), "{error}");
+    }
+
+    #[test]
+    fn opening_a_busy_clipboard_waits_for_the_other_process() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+
+        // Returns the result, and how often it tried and waited, if the first
+        // `failures` attempts find the clipboard taken.
+        let open_after = |failures: usize| {
+            let (mut attempts, mut waits) = (0, 0);
+            let result = open_with_retries(
+                || {
+                    attempts += 1;
+                    if attempts <= failures {
+                        return Err(E_ACCESSDENIED.into());
+                    }
+                    Ok(())
+                },
+                || waits += 1,
+            );
+            (result.is_ok(), attempts, waits)
+        };
+        assert_eq!(open_after(0), (true, 1, 0));
+        assert_eq!(open_after(2), (true, 3, 2));
+        assert_eq!(
+            open_after(OPEN_ATTEMPTS),
+            (false, OPEN_ATTEMPTS, OPEN_ATTEMPTS - 1)
+        );
     }
 
     #[test]
